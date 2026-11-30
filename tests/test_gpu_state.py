@@ -11,6 +11,7 @@ from nvidia_state_tray import (
     COLOR_COLD,
     COLOR_ERROR,
     IDLE_WATTS_THRESHOLD,
+    GFX_LOCK_CLOCK_MHZ,
     MEM_LOCK_CLOCK_MHZ,
     POLL_FAST_MS,
     POLL_IDLE_MS,
@@ -19,7 +20,7 @@ from nvidia_state_tray import (
     next_poll_ms,
     read_power_draw,
     read_power_state,
-    set_mem_clock_lock,
+    set_clock_lock,
 )
 
 
@@ -132,41 +133,60 @@ def test_next_poll_none_watts_returns_idle():
     assert next_poll_ms("D0", None) == POLL_IDLE_MS
 
 
-def test_set_mem_clock_lock_enable_runs_lmc():
+def _ok():
     mock = MagicMock()
     mock.returncode = 0
-    with patch("nvidia_state_tray.subprocess.run", return_value=mock) as run:
-        assert set_mem_clock_lock(True) is True
-    cmd = run.call_args.args[0]
-    assert cmd[:3] == ["sudo", "-n", "nvidia-smi"]
-    assert "-lmc" in cmd
-    assert f"{MEM_LOCK_CLOCK_MHZ},{MEM_LOCK_CLOCK_MHZ}" in cmd
+    return mock
 
 
-def test_set_mem_clock_lock_disable_runs_rmc():
-    mock = MagicMock()
-    mock.returncode = 0
-    with patch("nvidia_state_tray.subprocess.run", return_value=mock) as run:
-        assert set_mem_clock_lock(False) is True
-    cmd = run.call_args.args[0]
-    assert cmd[:3] == ["sudo", "-n", "nvidia-smi"]
-    assert "-rmc" in cmd
-    assert "-lmc" not in cmd
-
-
-def test_set_mem_clock_lock_nonzero_exit_returns_false():
+def _fail():
     mock = MagicMock()
     mock.returncode = 1
-    with patch("nvidia_state_tray.subprocess.run", return_value=mock):
-        assert set_mem_clock_lock(True) is False
+    return mock
 
 
-def test_set_mem_clock_lock_sudo_missing_returns_false():
+def _flags(run):
+    cmds = [c.args[0] for c in run.call_args_list]
+    assert all(cmd[:3] == ["sudo", "-n", "nvidia-smi"] for cmd in cmds)
+    return [cmd[3] for cmd in cmds], cmds
+
+
+def test_set_clock_lock_enable_locks_mem_and_gfx():
+    with patch("nvidia_state_tray.subprocess.run", return_value=_ok()) as run:
+        assert set_clock_lock(True) is True
+    flags, cmds = _flags(run)
+    assert flags == ["-lmc", "-lgc"]
+    assert cmds[0][4] == f"{MEM_LOCK_CLOCK_MHZ},{MEM_LOCK_CLOCK_MHZ}"
+    assert cmds[1][4] == f"{GFX_LOCK_CLOCK_MHZ},{GFX_LOCK_CLOCK_MHZ}"
+
+
+def test_set_clock_lock_disable_resets_both():
+    with patch("nvidia_state_tray.subprocess.run", return_value=_ok()) as run:
+        assert set_clock_lock(False) is True
+    assert _flags(run)[0] == ["-rmc", "-rgc"]
+
+
+def test_set_clock_lock_partial_failure_rolls_back():
+    # mem lock ok, gfx lock refused (e.g. old sudoers rule) -> undo both
+    with patch("nvidia_state_tray.subprocess.run",
+               side_effect=[_ok(), _fail(), _ok(), _ok()]) as run:
+        assert set_clock_lock(True) is False
+    assert _flags(run)[0] == ["-lmc", "-lgc", "-rmc", "-rgc"]
+
+
+def test_set_clock_lock_unlock_tries_both_even_if_first_fails():
+    with patch("nvidia_state_tray.subprocess.run",
+               side_effect=[_fail(), _ok()]) as run:
+        assert set_clock_lock(False) is False
+    assert _flags(run)[0] == ["-rmc", "-rgc"]
+
+
+def test_set_clock_lock_sudo_missing_returns_false():
     with patch("nvidia_state_tray.subprocess.run", side_effect=FileNotFoundError):
-        assert set_mem_clock_lock(True) is False
+        assert set_clock_lock(True) is False
 
 
-def test_set_mem_clock_lock_timeout_returns_false():
+def test_set_clock_lock_timeout_returns_false():
     with patch("nvidia_state_tray.subprocess.run",
                side_effect=subprocess.TimeoutExpired("nvidia-smi", 5)):
-        assert set_mem_clock_lock(False) is False
+        assert set_clock_lock(False) is False

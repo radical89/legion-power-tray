@@ -47,18 +47,24 @@ The icon will appear in your system tray within a few seconds.
 bash uninstall.sh
 ```
 
-## Memory-clock lock (anti-stutter)
+## Clock lock (anti-stutter)
 
-Right-click the tray icon → **Lock mem clock (anti-stutter)** pins the GPU
-memory clock at 14001 MHz. On this driver every memory-clock switch stalls
-the whole machine for ~4–5 ms ([open-gpu-kernel-modules#1248]); pinning the
-clock stops audio blips and frame hitches while gaming. Unlock when done —
-a pinned memory clock raises idle power draw.
+Right-click the tray icon → **Lock GPU clocks (anti-stutter)** pins the GPU
+memory clock at 14001 MHz and the graphics clock at 2400 MHz. On this driver
+GPU clock switches stall the whole machine for ~4–5 ms
+([open-gpu-kernel-modules#1248]). Memory-clock switches caused stall storms on
+610.x; on 620.x the graphics clock moving did the same with memory pinned
+(storm seconds dropped from 84% to ~1% once both were locked). Pinning both
+stops audio blips and frame hitches while gaming. Unlock when done: pinned
+clocks raise idle power draw and drain the battery.
+
+If locking fails half way, the tray resets both clocks so the GPU is never
+left half-locked.
 
 Requires a passwordless sudo rule (edit the user as needed):
 
 ```bash
-echo 'karlos ALL=(root) NOPASSWD: /usr/bin/nvidia-smi -lmc 14001\,14001, /usr/bin/nvidia-smi -rmc' | sudo tee /etc/sudoers.d/nvidia-mem-lock
+echo 'karlos ALL=(root) NOPASSWD: /usr/bin/nvidia-smi -lmc 14001\,14001, /usr/bin/nvidia-smi -rmc, /usr/bin/nvidia-smi -lgc 2400\,2400, /usr/bin/nvidia-smi -rgc' | sudo tee /etc/sudoers.d/nvidia-mem-lock
 sudo chmod 440 /etc/sudoers.d/nvidia-mem-lock
 sudo visudo -c
 ```
