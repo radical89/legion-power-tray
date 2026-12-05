@@ -1,0 +1,121 @@
+#!/usr/bin/bash
+# Keep the RAPL-MMIO CPU power limit matched to the Fn+Q platform profile on Lenovo Legion laptops.
+# Part of legion-power-tray: https://github.com/radical89/legion-power-tray
+# Firmware leaves MMIO at 30/30 W on Linux and the EC's own per-profile limits are not enforced (measured on a
+# Legion Pro 7 16IAX10H), so this loop is the only thing that ties CPU power to the profile. Polling also catches boot, resume and any reset
+# (sysfs gives no inotify/uevent for silent firmware resets, so an event-driven design would miss them).
+set -u
+MMIO=${MMIO_DIR:-/sys/class/powercap/intel-rapl-mmio:0}
+SUPPLY=${SUPPLY_DIR:-/sys/class/power_supply}
+STATE=${STATE_DIR:-/run/legion-power}   # clocks-locked marker, written by legion-ctl
+SMI=${SMI_BIN:-/usr/bin/nvidia-smi}
+CONF=${CONF_FILE:-/etc/default/legion-power}
+INTERVAL=${INTERVAL:-2}
+
+profile_file() {   # resolved every tick: the ACPI path only appears once the WMI driver has probed
+  [ -n "${PROFILE_FILE:-}" ] && { echo "$PROFILE_FILE"; return; }
+  [ -e /sys/firmware/acpi/platform_profile ] && echo /sys/firmware/acpi/platform_profile \
+    || echo /sys/class/platform-profile/platform-profile-0/profile
+}
+
+on_battery() {   # true only if a mains supply exists and none is online
+  local d t o found=1
+  for d in "$SUPPLY"/*; do
+    read -r t < "$d/type" 2>/dev/null || continue; [ "$t" = Mains ] || continue
+    found=0; read -r o < "$d/online" 2>/dev/null; [ "${o:-0}" = 1 ] && return 1
+  done
+  return $found
+}
+
+# limits from the config, parsed (never sourced): KEY="PL1 PL2" in whole watts, 5..300, PL2 >= PL1; else the default
+conf_limits() {
+  local v a b
+  # no leading zeros: bash arithmetic would read 080 as octal; an optional trailing # comment is allowed
+  v=$(sed -En "s/^$1=\"?([1-9][0-9]{0,2})[[:space:]]+([1-9][0-9]{0,2})\"?[[:space:]]*(#.*)?\$/\1 \2/p" "$CONF" 2>/dev/null | tail -n 1)
+  read -r a b <<< "${v:-x}"
+  if num "$a" && num "$b" && [ "$a" -ge 5 ] && [ "$b" -le 300 ] && [ "$b" -ge "$a" ]; then echo "$a $b"; else echo "$2"; fi
+}
+load_limits() {   # once at start: restart the service after editing the config
+  L_LOW=$(conf_limits LIMIT_LOW_POWER "35 45"); L_BAL=$(conf_limits LIMIT_BALANCED "65 90")
+  L_PERF=$(conf_limits LIMIT_PERFORMANCE "90 110"); L_MAX=$(conf_limits LIMIT_MAX_POWER "90 110")
+  L_BATT=$(conf_limits LIMIT_BATTERY "35 45")
+  echo "limits W: low-power $L_LOW, balanced $L_BAL, performance $L_PERF, max-power $L_MAX, battery $L_BATT" >&2
+}
+
+limits() {   # watts: long-term short-term
+  case $1 in
+    low-power) echo "$L_LOW" ;;
+    balanced) echo "$L_BAL" ;;
+    performance) echo "$L_PERF" ;;
+    max-power) echo "$L_MAX" ;;
+    battery) echo "$L_BATT" ;;
+    *) return 1 ;;   # custom, unknown, or not readable yet: leave the limit alone
+  esac
+}
+
+num() { [[ $1 =~ ^[0-9]+$ ]]; }
+get() { cat "$MMIO/$1" 2>/dev/null; }
+near() { num "$1" && num "$2" || return 1; local d=$(($1 - $2)); [ "${d#-}" -le 250000 ]; }   # RAPL stores 125 mW steps
+# a write counts only if the value reads back (catches errors and silent clamps)
+write() { echo "$2" 2>/dev/null > "$MMIO/constraint_$1_power_limit_uw" && near "$(get "constraint_$1_power_limit_uw")" "$2" \
+  || { FAILED="$FAILED constraint_$1=$2"; return 1; }; }
+
+# unplugged while set up for gaming: leave max-power and unlock the GPU clocks, so a forgotten gaming setup
+# can't drain the battery. Runs only on battery, and only when one of the two is actually set.
+# Each nvidia-smi call stalls the whole machine, so the unlock gets at most UNLOCK_MAX attempts per unplug (a GPU
+# still waking from sleep can fail the first one); the counter resets when AC comes back.
+UNLOCK_MAX=3
+unplug_guard() {
+  local err
+  if [ "$2" = max-power ]; then
+    if echo balanced 2>/dev/null > "$1" && [ "$(cat "$1" 2>/dev/null)" = balanced ]; then echo "unplugged: max-power -> balanced" >&2
+    else gfail "unplugged: could not leave max-power"; fi
+  fi
+  if [ -e "$STATE/clocks-locked" ] && [ "$UNLOCK_TRIES" -lt "$UNLOCK_MAX" ]; then
+    UNLOCK_TRIES=$((UNLOCK_TRIES + 1))
+    # both always run; output kept only for the failure line (nvidia-smi prints some errors to stdout)
+    err=$( { r=0; "$SMI" -rmc || r=1; "$SMI" -rgc || r=1; exit $r; } 2>&1 )
+    if [ $? = 0 ]; then
+      rm -f "$STATE/clocks-locked" && echo "unplugged: GPU clocks unlocked" >&2 || gfail "unplugged: clocks unlocked but marker not removed"
+    else
+      gfail "unplugged: GPU clock unlock failed (try $UNLOCK_TRIES/$UNLOCK_MAX): $(echo "$err" | tr '\n' ' ')"
+    fi
+  fi
+}
+gfail() { [ "$1" != "$LASTGFAIL" ] && echo "$1" >&2; LASTGFAIL=$1; }   # guard failures, deduplicated on their own
+
+# failures repeat every tick, so the same failure line twice in a row is logged once; a successful restore
+# only happens when something changed the limit, so every one is logged (a repeated "was 30/30" = a reset to watch)
+fail() { [ "$1" != "$LASTFAIL" ] && echo "$1" >&2; LASTFAIL=$1; }
+
+apply() {
+  local p l pl1 pl2 c1 c2 en mode
+  local pf batt=0; pf=$(profile_file); p=$(cat "$pf" 2>/dev/null); mode=$p
+  on_battery && batt=1
+  if [ $batt = 1 ]; then unplug_guard "$pf" "$p"; p=$(cat "$pf" 2>/dev/null); mode=$p; else UNLOCK_TRIES=0; LASTGFAIL=""; fi
+  # on battery every profile gets LIMIT_BATTERY
+  [ $batt = 1 ] && { mode=battery; p="$p (battery)"; }
+  l=$(limits "$mode") || return 0
+  read -r pl1 pl2 <<< "$l"; pl1=$((pl1 * 1000000)); pl2=$((pl2 * 1000000))
+  c1=$(get constraint_0_power_limit_uw); c2=$(get constraint_1_power_limit_uw); en=$(get enabled)
+  num "$c1" && num "$c2" || return 0   # driver not probed yet (early boot / resume)
+  near "$c1" "$pl1" && near "$c2" "$pl2" && [ "$en" = 1 ] && return 0
+  FAILED=""
+  # order the writes so short-term >= long-term holds after each one; stop at the first failure
+  if [ "$pl1" -gt "$c2" ]; then write 1 "$pl2" && write 0 "$pl1"; else write 0 "$pl1" && write 1 "$pl2"; fi
+  if [ -n "$FAILED" ]; then
+    fail "$p: write failed:$FAILED (now $(get constraint_0_power_limit_uw)/$(get constraint_1_power_limit_uw) uW)"; return 0
+  fi
+  if [ "$en" != 1 ]; then
+    echo 1 2>/dev/null > "$MMIO/enabled"; [ "$(get enabled)" = 1 ] || { fail "$p: enable failed"; return 0; }
+  fi
+  LASTFAIL=""
+  echo "$p: $((pl1 / 1000000))/$((pl2 / 1000000)) W (was $((c1 / 1000000))/$((c2 / 1000000)) W, enabled=$en)" >&2
+}
+
+LASTFAIL=""; LASTGFAIL=""; UNLOCK_TRIES=0
+load_limits
+while :; do
+  apply
+  sleep "$INTERVAL"
+done

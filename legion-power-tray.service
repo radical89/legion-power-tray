@@ -1,0 +1,13 @@
+[Unit]
+Description=Legion power tray (platform profile, dGPU state, GPU clock lock, Gaming mode)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/legion-power-tray
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

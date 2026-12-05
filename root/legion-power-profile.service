@@ -1,0 +1,22 @@
+[Unit]
+Description=Match the CPU power limit (RAPL MMIO) to the platform profile (Fn+Q)
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/local/bin/legion-power-profile
+Restart=always
+RestartSec=5
+# ProtectSystem=strict keeps /sys writable; ProtectKernelTunables would block the powercap writes, so it's left out
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+# /run/legion-power holds the clocks-locked marker; preserved so a restart does not forget a locked GPU
+RuntimeDirectory=legion-power
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=multi-user.target

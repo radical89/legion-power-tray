@@ -1,0 +1,72 @@
+#!/usr/bin/bash -p
+# Root helper for the power tray: the only privileged actions it may ask for. sudoers allows exact command lines
+# (see legion-ctl.sudoers), and this script re-checks every argument, so nothing user-supplied reaches a path or shell.
+#   legion-ctl profile low-power|balanced|performance|max-power   (max-power refused on battery)
+#   legion-ctl clocks lock|unlock                                  (lock refused on battery)
+# Clock lock state is the file /run/legion-power/clocks-locked, readable by everyone, written only here and by the
+# legion-power-profile service (which unlocks on unplug). The marker exists whenever the clocks may be locked.
+# Part of legion-power-tray: https://github.com/radical89/legion-power-tray
+set -u
+umask 022
+PATH=/usr/bin:/bin   # /bin for distros without merged /usr
+PROFILE=/sys/firmware/acpi/platform_profile
+SUPPLY=/sys/class/power_supply
+STATE=/run/legion-power
+SMI=/usr/bin/nvidia-smi
+CONF=/etc/default/legion-power
+# test hooks: only for an unprivileged caller; bash's own UID/EUID, so this can't fail open the way a forked id could
+if (( UID > 0 && EUID > 0 )); then
+  PROFILE=${LEGION_TEST_PROFILE:-$PROFILE}; SUPPLY=${LEGION_TEST_SUPPLY:-$SUPPLY}
+  STATE=${LEGION_TEST_STATE:-$STATE}; SMI=${LEGION_TEST_SMI:-$SMI}; CONF=${LEGION_TEST_CONF:-$CONF}
+fi
+MARK=$STATE/clocks-locked
+# read one KEY="digits" value from the config; the file is parsed, never sourced, so it can't run code as root
+# KEY=1234 or KEY="1234", optional trailing # comment; no leading zeros (bash would read them as octal); 100..50000 MHz
+conf() { local v; v=$(sed -En "s/^$1=\"?([1-9][0-9]{2,4})\"?[[:space:]]*(#.*)?\$/\1/p" "$CONF" 2>/dev/null | tail -n 1)
+  [ -n "$v" ] && [ "$v" -le 50000 ] && echo "$v" || echo "$2"; }
+# anti-stutter clocks (open-gpu-kernel-modules#1248); RTX 5080 Laptop defaults
+MEM=$(conf GPU_LOCK_MEM_MHZ 14001) GFX=$(conf GPU_LOCK_GFX_MHZ 2400)
+
+die() { echo "legion-ctl: $*" >&2; exit 1; }
+on_battery() {   # true only if a mains supply exists and none is online (same rule as legion-power-profile)
+  local d t o found=1
+  for d in "$SUPPLY"/*; do
+    read -r t < "$d/type" 2>/dev/null || continue; [ "$t" = Mains ] || continue
+    found=0; read -r o < "$d/online" 2>/dev/null; [ "${o:-0}" = 1 ] && return 1
+  done
+  return $found
+}
+# both resets always run; the marker goes only when both worked, because a failed unlock means still locked
+unlock() { local ok=0; "$SMI" -rmc >/dev/null || ok=1; "$SMI" -rgc >/dev/null || ok=1
+  [ $ok = 0 ] && { rm -f "$MARK" || ok=1; }; return $ok; }
+mark() { [ ! -L "$STATE" ] && mkdir -p -m 755 "$STATE" && [ ! -L "$MARK" ] && : > "$MARK"; }
+
+[ $# = 2 ] || die "usage: legion-ctl profile <low-power|balanced|performance|max-power> | clocks <lock|unlock>"
+case "$1 $2" in
+  "profile low-power"|"profile balanced"|"profile performance"|"profile max-power")
+    [ "$2" = max-power ] && on_battery && die "max-power refused on battery"
+    if [ -e "${PROFILE}_choices" ]; then
+      case " $(cat "${PROFILE}_choices") " in *" $2 "*) ;; *) die "$2 not offered by firmware" ;; esac
+    fi
+    echo "$2" > "$PROFILE" || die "write $PROFILE failed"
+    [ "$(cat "$PROFILE")" = "$2" ] || die "profile did not change (now $(cat "$PROFILE"))" ;;
+  "clocks lock")
+    on_battery && die "clock lock refused on battery"
+    had_mark=0; [ -e "$MARK" ] && had_mark=1
+    mark || die "cannot write $MARK"   # marker first: if anything below goes wrong it still says "maybe locked"
+    if ! "$SMI" -lmc "$MEM,$MEM" >/dev/null; then
+      # nothing got locked (e.g. nvidia-smi broken after a driver update): put the marker back the way it was
+      [ $had_mark = 1 ] || rm -f "$MARK"; die "clock lock failed (nothing locked)"
+    fi
+    if ! "$SMI" -lgc "$GFX,$GFX" >/dev/null; then
+      unlock || { mark; die "clock lock failed and rollback failed (GPU may still be locked)"; }
+      die "clock lock failed, rolled back"
+    fi
+    # unplugged while locking: the service's unplug unlock may already have run (and removed the marker), so undo here
+    if on_battery; then
+      unlock || { mark; die "unplugged during lock; unlock failed (GPU may still be locked)"; }
+      die "unplugged during lock, unlocked again"
+    fi ;;
+  "clocks unlock") unlock || die "clock unlock failed (GPU may still be locked)" ;;
+  *) die "refused: $*" ;;
+esac
