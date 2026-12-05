@@ -33,13 +33,15 @@ Right-click for the menu:
 
 - **Gaming mode**: switches to Extreme and locks the GPU clocks. Can also stop a local AI server to free GPU memory
   (see [Options](#options)). Turning it off unlocks the clocks and puts back the profile you had before.
-- **Quiet / Balanced / Performance / Extreme**: the four profiles. Fn+Q only cycles through the first three.
+- **Quiet / Balanced / Performance / Extreme**: the four profiles. Fn+Q only cycles through the first three. Picking
+  anything but Extreme here also unlocks the GPU clocks, since the lock is only for gaming.
 - **Lock GPU clocks (anti-stutter)**: the clock lock on its own.
 - **Check GPU power draw now**: asks the GPU for its current watts. This is the only thing that talks to the GPU, and
   only when you click it (see [Design](#design)).
 
 Gaming mode shows as on only while both parts are true. If you press Fn+Q mid-game the profile changes but the clocks
-stay locked: the icon keeps its gold border so you can see it, and you unlock from the menu.
+stay locked (the tray can't intercept the key): the icon keeps its gold border so you can see it. To unlock, pick
+any profile except Extreme from the menu (the current one works too), or untick **Lock GPU clocks**.
 
 ## Will it work on my laptop?
 

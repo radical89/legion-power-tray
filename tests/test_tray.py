@@ -375,3 +375,50 @@ def test_find_nvidia_3d_controller(tmp_path):
     dev = tmp_path / "0000:01:00.0"; dev.mkdir()
     (dev / "vendor").write_text("0x10de\n"); (dev / "class").write_text("0x030200\n")
     assert find_nvidia_pci_address(sysfs_base=str(tmp_path)) == "0000:01:00.0"
+
+
+@pytest.mark.parametrize("current,locked,pick,calls", [
+    ("max-power", True, "low-power", [("profile", "low-power"), ("clocks", "unlock")]),   # leaving a game for Quiet
+    ("low-power", True, "low-power", [("clocks", "unlock")]),            # re-picking Quiet still drops the lock
+    ("performance", True, "max-power", [("profile", "max-power")]),      # Extreme keeps the lock
+    ("max-power", True, "max-power", []),                                # re-picking Extreme while locked: no-op
+    ("max-power", False, "balanced", [("profile", "balanced")]),         # no lock, nothing to unlock
+    ("balanced", False, "balanced", []),                                 # checked item, unlocked: no-op
+])
+def test_profile_pick_drops_clock_lock(qapp, tmp_path, current, locked, pick, calls):
+    from legion_power_tray import PowerTray
+    prior = tmp_path / "prior"; prior.write_text("low-power\n")
+    with patch("legion_power_tray.read_status", return_value=_status(profile="balanced")), \
+         patch("legion_power_tray.read_refresh_rate", return_value=None):
+        tray = PowerTray("0000:02:00.0")
+        tray.timer.stop(); tray.display_timer.stop()
+    # the click re-reads the hardware, so the state set here (not the stale one above) decides
+    with patch("legion_power_tray.read_status", return_value=_status(profile=current, locked=locked)), \
+         patch("legion_power_tray.PRIOR_FILE", prior), \
+         patch("legion_power_tray.legion_ctl", return_value=None) as ctl, patch.object(tray, "_notify") as notify:
+        tray._on_profile(pick)
+    assert [c.args for c in ctl.call_args_list] == calls
+    if not calls:
+        notify.assert_not_called()
+    else:
+        assert notify.call_args.args[2].endswith(", GPU clocks unlocked") == (("clocks", "unlock") in calls)
+    assert prior.exists() == (("clocks", "unlock") not in calls)   # ending Gaming mode here forgets the old profile
+
+
+def test_profile_pick_shows_one_error_once(qapp):
+    from legion_power_tray import PowerTray
+    with patch("legion_power_tray.read_status", return_value=_status(profile="max-power", locked=True)), \
+         patch("legion_power_tray.read_refresh_rate", return_value=None):
+        tray = PowerTray("0000:02:00.0")
+        tray.timer.stop(); tray.display_timer.stop()
+        with patch("legion_power_tray.legion_ctl", return_value="sudo: a password is required"), \
+             patch.object(tray, "_notify") as notify:
+            tray._on_profile("low-power")
+    assert notify.call_args.args[1] == ["sudo: a password is required"]
+
+
+def test_leave_gaming_forgets_prior(tmp_path):
+    prior = tmp_path / "prior"; prior.write_text("low-power\n")
+    with patch("legion_power_tray.legion_ctl", return_value=None) as ctl:
+        assert leave_gaming(prior) == []
+    assert ctl.call_args_list[-1].args == ("profile", "low-power") and not prior.exists()

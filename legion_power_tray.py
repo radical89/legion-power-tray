@@ -266,7 +266,9 @@ def leave_gaming(prior_file: Path = PRIOR_FILE) -> list[str]:
     """Unlock GPU clocks and go back to the remembered profile (performance if none). The LLM server stays off."""
     prior = read_text(prior_file)
     prior = prior if prior in MENU_PROFILES and prior != "max-power" else "performance"
-    return [err for err in (legion_ctl("clocks", "unlock"), legion_ctl("profile", prior)) if err]
+    errs = [err for err in (legion_ctl("clocks", "unlock"), legion_ctl("profile", prior)) if err]
+    prior_file.unlink(missing_ok=True)   # used once: a later session must not restore this one's profile
+    return list(dict.fromkeys(errs))
 
 
 # ---------- drawing ----------
@@ -417,10 +419,17 @@ class PowerTray:
             self._notify("Gaming mode", leave_gaming(), "Off: GPU clocks unlocked, previous profile restored")
 
     def _on_profile(self, prof: str) -> None:
-        if prof == self.status.profile:   # clicking the checked item still fires; nothing to do
+        self.status = read_status(self.pci_address)   # the menu may have been open a while (Fn+Q, unplug)
+        # the clock lock is for gaming: picking any other profile from the menu ends it too
+        unlock = self.status.locked and prof != "max-power"
+        if prof == self.status.profile and not unlock:   # clicking the checked item still fires; nothing to do
             return
-        err = legion_ctl("profile", prof)
-        self._notify("Power profile", [err] if err else [], PROFILES[prof].label)
+        errs = [e for e in (legion_ctl("profile", prof) if prof != self.status.profile else None,
+                            legion_ctl("clocks", "unlock") if unlock else None) if e]
+        if unlock:
+            PRIOR_FILE.unlink(missing_ok=True)   # Gaming mode ended here, not via leave_gaming
+        self._notify("Power profile", list(dict.fromkeys(errs)),   # one cause (e.g. sudoers) fails both: show it once
+                     PROFILES[prof].label + (", GPU clocks unlocked" if unlock else ""))
 
     def _on_lock(self, checked: bool) -> None:
         err = legion_ctl("clocks", "lock" if checked else "unlock")
