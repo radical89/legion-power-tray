@@ -66,21 +66,33 @@ write() { echo "$2" 2>/dev/null > "$MMIO/constraint_$1_power_limit_uw" && near "
 # still waking from sleep can fail the first one); the counter resets when AC comes back.
 UNLOCK_MAX=3
 unplug_guard() {
-  local err
   if [ "$2" = max-power ]; then
     if echo balanced 2>/dev/null > "$1" && [ "$(cat "$1" 2>/dev/null)" = balanced ]; then echo "unplugged: max-power -> balanced" >&2
     else gfail "unplugged: could not leave max-power"; fi
   fi
   if [ -e "$STATE/clocks-locked" ] && [ "$UNLOCK_TRIES" -lt "$UNLOCK_MAX" ]; then
     UNLOCK_TRIES=$((UNLOCK_TRIES + 1))
-    # both always run; output kept only for the failure line (nvidia-smi prints some errors to stdout)
-    err=$( { r=0; "$SMI" -rmc || r=1; "$SMI" -rgc || r=1; exit $r; } 2>&1 )
-    if [ $? = 0 ]; then
-      rm -f "$STATE/clocks-locked" && echo "unplugged: GPU clocks unlocked" >&2 || gfail "unplugged: clocks unlocked but marker not removed"
-    else
-      gfail "unplugged: GPU clock unlock failed (try $UNLOCK_TRIES/$UNLOCK_MAX): $(echo "$err" | tr '\n' ' ')"
-    fi
+    unlock_clocks "unplugged" "(try $UNLOCK_TRIES/$UNLOCK_MAX)"
   fi
+}
+unlock_clocks() {   # $1 = why, for the log; $2 = extra failure detail
+  local err rc
+  # same lock as legion-ctl, so this can't run in the middle of a lock; re-check the marker once we hold it
+  # 0600 lock file (see legion-ctl); a short wait: this loop also applies CPU limits, and nvidia-smi takes ~1 s at most
+  command -v flock >/dev/null || { gfail "$1: flock (util-linux) not found"; return 1; }
+  [ -L "$STATE" ] || [ -L "$STATE/lock" ] && { gfail "$1: $STATE/lock is a symlink"; return 1; }
+  ( umask 077; : >> "$STATE/lock" ) 2>/dev/null; chmod 600 "$STATE/lock" 2>/dev/null
+  { exec 9>>"$STATE/lock"; } 2>/dev/null || { gfail "$1: cannot open $STATE/lock"; return 1; }
+  flock -w 5 9 || { gfail "$1: clock lock busy (another clock change is running)"; exec 9>&-; return 1; }
+  if [ ! -e "$STATE/clocks-locked" ]; then exec 9>&-; return 0; fi   # someone else unlocked meanwhile
+  # both always run; output kept only for the failure line (nvidia-smi prints some errors to stdout)
+  err=$( { r=0; "$SMI" -rmc || r=1; "$SMI" -rgc || r=1; exit $r; } 2>&1 9>&- ); rc=$?   # children don't inherit the lock
+  if [ $rc = 0 ]; then
+    rm -f "$STATE/clocks-locked" && echo "$1: GPU clocks unlocked" >&2 || gfail "$1: clocks unlocked but marker not removed"
+  else
+    gfail "$1: GPU clock unlock failed${2:+ $2}: $(echo "$err" | tr '\n' ' ')"
+  fi
+  exec 9>&-   # closing the descriptor releases the lock
 }
 gfail() { [ "$1" != "$LASTGFAIL" ] && echo "$1" >&2; LASTGFAIL=$1; }   # guard failures, deduplicated on their own
 
@@ -92,7 +104,17 @@ apply() {
   local p l pl1 pl2 c1 c2 en mode
   local pf batt=0; pf=$(profile_file); p=$(cat "$pf" 2>/dev/null); mode=$p
   on_battery && batt=1
-  if [ $batt = 1 ]; then unplug_guard "$pf" "$p"; p=$(cat "$pf" 2>/dev/null); mode=$p; else UNLOCK_TRIES=0; LASTGFAIL=""; fi
+  if [ $batt = 1 ]; then
+    unplug_guard "$pf" "$p"; p=$(cat "$pf" 2>/dev/null); mode=$p
+  else
+    UNLOCK_TRIES=0; LASTGFAIL=""
+    # on AC, leaving max-power ends a gaming session (Fn+Q can't select it and the tray never sees the key): drop the
+    # lock. One try: a failure keeps the marker, so the tray's gold border shows it and the unplug guard stays armed.
+    if [ "$PREV" = max-power ] && [ -n "$p" ] && [ "$p" != max-power ] && [ -e "$STATE/clocks-locked" ]; then
+      unlock_clocks "left max-power ($p)"
+    fi
+  fi
+  [ -n "$p" ] && PREV=$p   # an unreadable tick must not forget that we were in max-power
   # on battery every profile gets LIMIT_BATTERY
   [ $batt = 1 ] && { mode=battery; p="$p (battery)"; }
   l=$(limits "$mode") || return 0
@@ -113,7 +135,7 @@ apply() {
   echo "$p: $((pl1 / 1000000))/$((pl2 / 1000000)) W (was $((c1 / 1000000))/$((c2 / 1000000)) W, enabled=$en)" >&2
 }
 
-LASTFAIL=""; LASTGFAIL=""; UNLOCK_TRIES=0
+LASTFAIL=""; LASTGFAIL=""; UNLOCK_TRIES=0; PREV=""
 load_limits
 while :; do
   apply

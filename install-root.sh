@@ -26,6 +26,7 @@ if [[ ${vendor,,} != lenovo* || ${model,,} != *legion* ]] && [ $force = 0 ]; the
 fi
 [ -e /sys/firmware/acpi/platform_profile ] || echo "Warning: /sys/firmware/acpi/platform_profile is missing (is lenovo-wmi-gamezone loaded?); profile switching won't work."
 command -v visudo >/dev/null || { echo "visudo not found; can't check the sudoers rule safely." >&2; exit 1; }
+command -v flock >/dev/null || { echo "flock not found: install util-linux." >&2; exit 1; }
 
 # stage the sudoers rule in /etc/sudoers.d itself (a dotted name sudo ignores): root-owned dir, same filesystem,
 # validated before anything is installed, then renamed into place atomically

@@ -39,9 +39,11 @@ Right-click for the menu:
 - **Check GPU power draw now**: asks the GPU for its current watts. This is the only thing that talks to the GPU, and
   only when you click it (see [Design](#design)).
 
-Gaming mode shows as on only while both parts are true. If you press Fn+Q mid-game the profile changes but the clocks
-stay locked (the tray can't intercept the key): the icon keeps its gold border so you can see it. To unlock, pick
-any profile except Extreme from the menu (the current one works too), or untick **Lock GPU clocks**.
+Gaming mode shows as on only while both parts are true. Leaving Extreme ends it: Fn+Q can't select Extreme, so
+pressing Fn+Q mid-game switches profile and the power service unlocks the clocks within about 2 seconds (the tray
+never sees the key, so this needs the service from `--power-service`). A lock you set on its own in another profile
+is left alone; to drop it, pick any profile except Extreme from the menu (the current one works too), or untick
+**Lock GPU clocks**.
 
 ## Will it work on my laptop?
 
@@ -85,10 +87,11 @@ sudo ./install-root.sh --power-service  # the root side, including the 30 W CPU 
 | `legion-ctl` | `/usr/local/bin/` | The only root helper the tray uses (see [Security](#security)) |
 | sudoers rule | `/etc/sudoers.d/legion-ctl` | Lets your user run exactly six `legion-ctl` commands without a password. Checked with `visudo` before it's installed |
 | config | `/etc/default/legion-power` | Power limits and lock clocks. Never overwritten on reinstall |
-| `legion-power-profile` service | `/usr/local/bin/`, `/etc/systemd/system/` | Only with `--power-service`: keeps the CPU limit matched to the profile, and undoes Extreme and the clock lock on unplug |
+| `legion-power-profile` service | `/usr/local/bin/`, `/etc/systemd/system/` | Only with `--power-service`: keeps the CPU limit matched to the profile, undoes Extreme and the clock lock on unplug, and unlocks the clocks when you leave Extreme (Fn+Q) |
 
 Leave out `--power-service` if your CPU limit isn't capped and you only want the tray and Gaming mode. The battery
-safety net is part of the service, though, so without it unplugging won't undo Gaming mode automatically.
+safety net and the Fn+Q unlock are part of the service, though, so without it unplugging or Fn+Q won't end Gaming
+mode automatically.
 
 The installer refuses machines that don't identify as a Lenovo Legion; `--force` overrides that at your own risk.
 
@@ -174,10 +177,12 @@ constantly, and the stalls add up to audio crackle and frame hitches. Locking bo
 stops the clock changes. On the test laptop the share of seconds with stall storms dropped from 84 % to about 1 %.
 The lock raises idle power, so the tray shows it with a gold border and it's meant for gaming sessions only.
 
-**Battery safety net.** Extreme and the clock lock draw more than the battery should deliver. `legion-ctl` refuses
+**Battery safety net, and leaving Extreme.** Extreme and the clock lock draw more than the battery should deliver. `legion-ctl` refuses
 both on battery. If you unplug while they're on, the power service switches Extreme to Balanced and unlocks the clocks
-within about 2 seconds, whether or not the tray is running. It knows the clocks are locked from a marker file,
-`/run/legion-power/clocks-locked`, which `legion-ctl` writes before locking and removes only after a successful unlock.
+within about 2 seconds, whether or not the tray is running. On AC it also unlocks the clocks whenever the profile
+leaves Extreme, so Fn+Q (which the tray can't see) ends a gaming session completely. It knows the clocks are locked from a marker file,
+`/run/legion-power/clocks-locked`, written before a lock and removed only after a successful unlock (by `legion-ctl`
+or the service). The two take turns through a lock file (`flock`), so an unlock can't land in the middle of a lock.
 
 ## Design
 

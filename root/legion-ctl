@@ -4,7 +4,8 @@
 #   legion-ctl profile low-power|balanced|performance|max-power   (max-power refused on battery)
 #   legion-ctl clocks lock|unlock                                  (lock refused on battery)
 # Clock lock state is the file /run/legion-power/clocks-locked, readable by everyone, written only here and by the
-# legion-power-profile service (which unlocks on unplug). The marker exists whenever the clocks may be locked.
+# legion-power-profile service (which unlocks on unplug, and on AC when the profile leaves max-power). The marker exists
+# whenever the clocks may be locked. Clock changes here and in the service are serialized with flock on $STATE/lock.
 # Part of legion-power-tray: https://github.com/radical89/legion-power-tray
 set -u
 umask 022
@@ -40,6 +41,16 @@ on_battery() {   # true only if a mains supply exists and none is online (same r
 unlock() { local ok=0; "$SMI" -rmc >/dev/null || ok=1; "$SMI" -rgc >/dev/null || ok=1
   [ $ok = 0 ] && { rm -f "$MARK" || ok=1; }; return $ok; }
 mark() { [ ! -L "$STATE" ] && mkdir -p -m 755 "$STATE" && [ ! -L "$MARK" ] && : > "$MARK"; }
+# one clock change at a time: otherwise the service could unlock (and drop the marker) halfway through a lock,
+# leaving the GPU locked with no marker. Held until exit. The lock file is 0600: flock works on a read-only descriptor,
+# so a readable file would let any user hold the lock and block unlocking. Wait < the tray's 15 s sudo timeout.
+serialize() {
+  command -v flock >/dev/null || die "flock (util-linux) not found"
+  [ ! -L "$STATE" ] && mkdir -p -m 755 "$STATE" && [ ! -L "$STATE/lock" ] || die "cannot use $STATE"
+  umask 077; { exec 9>>"$STATE/lock"; } 2>/dev/null || die "cannot open $STATE/lock"; umask 022
+  chmod 600 "$STATE/lock" || die "cannot secure $STATE/lock"
+  flock -w 8 9 || die "clock state busy (another clock change is running)"
+}
 
 [ $# = 2 ] || die "usage: legion-ctl profile <low-power|balanced|performance|max-power> | clocks <lock|unlock>"
 case "$1 $2" in
@@ -51,6 +62,7 @@ case "$1 $2" in
     echo "$2" > "$PROFILE" || die "write $PROFILE failed"
     [ "$(cat "$PROFILE")" = "$2" ] || die "profile did not change (now $(cat "$PROFILE"))" ;;
   "clocks lock")
+    serialize   # first, so the battery check below is current once we hold the lock
     on_battery && die "clock lock refused on battery"
     had_mark=0; [ -e "$MARK" ] && had_mark=1
     mark || die "cannot write $MARK"   # marker first: if anything below goes wrong it still says "maybe locked"
@@ -67,6 +79,6 @@ case "$1 $2" in
       unlock || { mark; die "unplugged during lock; unlock failed (GPU may still be locked)"; }
       die "unplugged during lock, unlocked again"
     fi ;;
-  "clocks unlock") unlock || die "clock unlock failed (GPU may still be locked)" ;;
+  "clocks unlock") serialize; unlock || die "clock unlock failed (GPU may still be locked)" ;;
   *) die "refused: $*" ;;
 esac

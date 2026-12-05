@@ -353,8 +353,19 @@ class PowerTray:
         self._render()
         self.tray.show()   # after the first icon is set
 
-    def _poll(self) -> None:
+    def _refresh(self) -> None:
+        """Every status read goes through here, so a Gaming mode ended outside the menu is always noticed."""
+        was_gaming = self.status.gaming
         self.status = read_status(self.pci_address)
+        # ended by Fn+Q or unplugging: forget its saved profile (not on an unreadable tick: profile None)
+        if was_gaming and not self.status.gaming and self.status.profile is not None:
+            try:
+                PRIOR_FILE.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _poll(self) -> None:
+        self._refresh()
         self._render()
 
     def _poll_display(self) -> None:
@@ -375,7 +386,7 @@ class PowerTray:
         self._poll()
 
     def _rebuild_menu(self) -> None:
-        self.status = read_status(self.pci_address)
+        self._refresh()
         self.refresh_hz = read_refresh_rate()
         st = self.status
         self.menu.clear()
@@ -419,13 +430,14 @@ class PowerTray:
             self._notify("Gaming mode", leave_gaming(), "Off: GPU clocks unlocked, previous profile restored")
 
     def _on_profile(self, prof: str) -> None:
-        self.status = read_status(self.pci_address)   # the menu may have been open a while (Fn+Q, unplug)
+        self._refresh()   # the menu may have been open a while (Fn+Q, unplug)
         # the clock lock is for gaming: picking any other profile from the menu ends it too
         unlock = self.status.locked and prof != "max-power"
         if prof == self.status.profile and not unlock:   # clicking the checked item still fires; nothing to do
             return
-        errs = [e for e in (legion_ctl("profile", prof) if prof != self.status.profile else None,
-                            legion_ctl("clocks", "unlock") if unlock else None) if e]
+        # unlock first (as leave_gaming does), so the service doesn't also see "left max-power" and unlock in parallel
+        errs = [e for e in (legion_ctl("clocks", "unlock") if unlock else None,
+                            legion_ctl("profile", prof) if prof != self.status.profile else None) if e]
         if unlock:
             PRIOR_FILE.unlink(missing_ok=True)   # Gaming mode ended here, not via leave_gaming
         self._notify("Power profile", list(dict.fromkeys(errs)),   # one cause (e.g. sudoers) fails both: show it once

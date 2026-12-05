@@ -378,7 +378,7 @@ def test_find_nvidia_3d_controller(tmp_path):
 
 
 @pytest.mark.parametrize("current,locked,pick,calls", [
-    ("max-power", True, "low-power", [("profile", "low-power"), ("clocks", "unlock")]),   # leaving a game for Quiet
+    ("max-power", True, "low-power", [("clocks", "unlock"), ("profile", "low-power")]),   # leaving a game for Quiet
     ("low-power", True, "low-power", [("clocks", "unlock")]),            # re-picking Quiet still drops the lock
     ("performance", True, "max-power", [("profile", "max-power")]),      # Extreme keeps the lock
     ("max-power", True, "max-power", []),                                # re-picking Extreme while locked: no-op
@@ -422,3 +422,36 @@ def test_leave_gaming_forgets_prior(tmp_path):
     with patch("legion_power_tray.legion_ctl", return_value=None) as ctl:
         assert leave_gaming(prior) == []
     assert ctl.call_args_list[-1].args == ("profile", "low-power") and not prior.exists()
+
+
+def test_poll_forgets_prior_when_gaming_ends_outside_the_menu(qapp, tmp_path):
+    from legion_power_tray import PowerTray
+    prior = tmp_path / "prior"; prior.write_text("low-power\n")
+    with patch("legion_power_tray.read_status", return_value=_status(profile="max-power", locked=True)), \
+         patch("legion_power_tray.read_refresh_rate", return_value=None), patch("legion_power_tray.PRIOR_FILE", prior):
+        tray = PowerTray("0000:02:00.0")
+        tray.timer.stop(); tray.display_timer.stop()
+        tray._poll()
+        assert prior.exists()                      # still gaming
+    with patch("legion_power_tray.read_status", return_value=_status(profile="balanced", locked=False)), \
+         patch("legion_power_tray.PRIOR_FILE", prior):
+        tray._poll()                               # Fn+Q: service unlocked, profile changed
+    assert not prior.exists()
+
+
+def test_menu_open_also_forgets_prior_when_gaming_ended(qapp, tmp_path):
+    from legion_power_tray import PowerTray
+    prior = tmp_path / "prior"; prior.write_text("low-power\n")
+    with patch("legion_power_tray.read_status", return_value=_status(profile="max-power", locked=True)), \
+         patch("legion_power_tray.read_refresh_rate", return_value=None):
+        tray = PowerTray("0000:02:00.0")
+        tray.timer.stop(); tray.display_timer.stop()
+    with patch("legion_power_tray.read_status", return_value=_status(profile=None, locked=False)), \
+         patch("legion_power_tray.PRIOR_FILE", prior), patch("legion_power_tray.read_refresh_rate", return_value=None):
+        tray._rebuild_menu()                       # unreadable tick: keep it
+    assert prior.exists()
+    tray.status = _status(profile="max-power", locked=True)
+    with patch("legion_power_tray.read_status", return_value=_status(profile="balanced", locked=False)), \
+         patch("legion_power_tray.PRIOR_FILE", prior), patch("legion_power_tray.read_refresh_rate", return_value=None):
+        tray._rebuild_menu()                       # opened the menu right after Fn+Q
+    assert not prior.exists()

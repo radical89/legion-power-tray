@@ -86,3 +86,53 @@ last=$(grep '^limits W:' "$t/log" | tail -n 1)
   && ok "config: comment allowed; PL2 < PL1, out of range, leading zero and code all fall back" || bad "config validation: $last"
 kill -0 "$pid" && ok "config: leading zero doesn't crash the service" || bad "service died on leading zero"
 [ ! -e "$t/pwned" ] && ok "config: never executed" || bad "config executed"
+
+# leaving max-power on AC (Fn+Q mid-game) unlocks the clocks; a lock taken in another profile is left alone
+rm -f "$t/smi.fail"; ac 1; pause; prof max-power; : > "$t/run/clocks-locked"; resume; sleep 0.5; : > "$t/smi.log"
+[ -e "$t/run/clocks-locked" ] && ok "max-power + lock on AC: stays locked" || bad "unlocked while still in max-power"
+prof balanced; for i in $(seq 30); do [ -e "$t/run/clocks-locked" ] || break; sleep 0.1; done
+[ ! -e "$t/run/clocks-locked" ] && grep -q -- '-rmc' "$t/smi.log" && grep -q -- '-rgc' "$t/smi.log" && grep -q 'left max-power (balanced): GPU clocks unlocked' "$t/log" \
+  && ok "Fn+Q out of max-power: clocks unlocked" || bad "leave max-power: $(cat "$t/smi.log" | tr '\n' ' ')"
+: > "$t/run/clocks-locked"; : > "$t/smi.log"; prof performance; sleep 0.8
+[ -e "$t/run/clocks-locked" ] && [ ! -s "$t/smi.log" ] && ok "lock outside max-power: left alone" || bad "manual lock was undone"
+rm -f "$t/run/clocks-locked"; prof max-power; sleep 0.5; prof low-power; sleep 0.8
+[ ! -s "$t/smi.log" ] && ok "leaving max-power unlocked: no nvidia-smi" || bad "nvidia-smi without a lock: $(cat "$t/smi.log")"
+
+# the AC rule doesn't add a 4th try to a failing unplug unlock from max-power
+pause; prof max-power; : > "$t/run/clocks-locked"; resume; sleep 0.5
+n0=$(wc -l < "$t/log"); printf -- '-rmc\n' > "$t/smi.fail"; : > "$t/smi.log"; ac 0; sleep 1.2
+[ "$(grep -c -- '-rmc' "$t/smi.log")" -eq 3 ] && ! tail -n +$((n0 + 1)) "$t/log" | grep -q 'left max-power' && ok "unplug from max-power: still 3 tries, no AC rule on battery" \
+  || bad "battery tries: $(grep -c -- '-rmc' "$t/smi.log") rmc calls"
+ac 1; rm -f "$t/smi.fail" "$t/run/clocks-locked"; sleep 0.5
+
+# a failed unlock on AC: logged once, marker kept, not retried every tick
+pause; prof max-power; : > "$t/run/clocks-locked"; resume; sleep 0.5
+printf -- '-rmc\n' > "$t/smi.fail"; : > "$t/smi.log"; prof balanced; sleep 1
+[ "$(grep -c -- '-rmc' "$t/smi.log")" -eq 1 ] && [ -e "$t/run/clocks-locked" ] && grep -q 'left max-power (balanced): GPU clock unlock failed: fake failure -rmc' "$t/log" \
+  && ok "failed AC unlock: one try, marker kept, logged" || bad "AC failure: $(grep -c -- '-rmc' "$t/smi.log") tries"
+rm -f "$t/smi.fail" "$t/run/clocks-locked"
+
+# max-power -> custom unlocks; an unreadable tick in between doesn't lose track of max-power
+pause; prof max-power; : > "$t/run/clocks-locked"; resume; sleep 0.5; prof custom; sleep 0.8
+[ ! -e "$t/run/clocks-locked" ] && ok "max-power -> custom: unlocked" || bad "custom kept lock"
+pause; prof max-power; : > "$t/run/clocks-locked"; resume; sleep 0.5
+pause; rm -f "$t/profile"; resume; sleep 0.5; prof balanced; sleep 0.8
+[ ! -e "$t/run/clocks-locked" ] && ok "unreadable tick between max-power and balanced: still unlocked" || bad "PREV lost on unreadable tick"
+
+# serialized with legion-ctl: while another holder has the lock (a lock in progress) the service waits, then unlocks
+pause; prof max-power; : > "$t/run/clocks-locked"; resume; sleep 0.5; : > "$t/smi.log"
+flock "$t/run/lock" sleep 2.5 & holder=$!; sleep 0.2; prof balanced; sleep 0.8
+[ -e "$t/run/clocks-locked" ] && [ ! -s "$t/smi.log" ] && ok "flock: service waits for a lock in progress" || bad "service didn't wait for the lock"
+wait "$holder"; sleep 0.5
+[ ! -e "$t/run/clocks-locked" ] && grep -q -- '-rmc' "$t/smi.log" && grep -q -- '-rgc' "$t/smi.log" && ok "flock: then unlocks (both resets)" || bad "no unlock after the lock was released"
+
+# marker removed by someone else while the service waited for the lock: no nvidia-smi calls
+pause; prof max-power; : > "$t/run/clocks-locked"; resume; sleep 0.5; : > "$t/smi.log"
+flock "$t/run/lock" sh -c "sleep 0.8; rm -f '$t/run/clocks-locked'" & holder=$!; sleep 0.2; prof balanced; wait "$holder"; sleep 0.6
+[ ! -s "$t/smi.log" ] && ok "marker gone while waiting: no unlock calls" || bad "unlocked an already-unlocked GPU"
+# a restart forgets the previous profile: an existing lock in balanced is a manual one and is kept
+pause; prof balanced; : > "$t/run/clocks-locked"; restart; sleep 0.8
+[ -e "$t/run/clocks-locked" ] && ok "restart in balanced: manual lock kept" || bad "restart dropped a manual lock"
+rm -f "$t/run/clocks-locked"
+[ "$(stat -c %a "$t/run/lock")" = 600 ] && ok "service lock file is 0600" || bad "lock mode $(stat -c %a "$t/run/lock")"
+! grep -qiE 'line [0-9]+:|command not found|unbound variable|syntax error|no such file|integer expected|denied' "$t/log" && ok "no bash errors anywhere in the log" || bad "bash error: $(grep -E 'line [0-9]+:' "$t/log" | head -2)"

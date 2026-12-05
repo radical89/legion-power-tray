@@ -53,3 +53,5 @@ ctl clocks unlock && [ ! -e "$t/run/clocks-locked" ] && ok "config: unlock after
 for v in 0800 99 60000; do printf 'GPU_LOCK_MEM_MHZ=%s\n' "$v" > "$t/conf"; : > "$t/smi.log"; ctl clocks lock
   grep -q -- '-lmc 14001,14001' "$t/smi.log" && ok "config: bad clock $v -> default" || bad "config clock $v: $(cat "$t/smi.log")"; ctl clocks unlock; done
 rm -f "$t/conf"; ln -s "$t/elsewhere" "$t/run/clocks-locked"; ctl clocks lock && bad "symlinked marker accepted" || ok "symlinked marker refused"; rm -f "$t/run/clocks-locked"
+ctl clocks lock; [ "$(stat -c %a "$t/run/lock")" = 600 ] && ok "lock file is 0600" || bad "lock file mode $(stat -c %a "$t/run/lock")"
+ctl clocks unlock
